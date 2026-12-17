@@ -1157,7 +1157,7 @@ func (manager *DockerManager) GetContainerLogs(
 RunUserServiceExecCommands
 Executes the given command inside the container with the given ID, blocking until the command completes
 */
-func (manager *DockerManager) RunUserServiceExecCommands(context context.Context, containerId, userId string, command []string, logOutput io.Writer) (int32, error) {
+func (manager *DockerManager) RunUserServiceExecCommands(ctx context.Context, containerId, userId string, command []string, logOutput io.Writer) (int32, error) {
 	dockerClient := manager.dockerClient
 	execConfig := container.ExecOptions{
 		User:         userId,
@@ -1174,7 +1174,7 @@ func (manager *DockerManager) RunUserServiceExecCommands(context context.Context
 		Cmd:          command,
 	}
 
-	createResp, err := dockerClient.ContainerExecCreate(context, containerId, execConfig)
+	createResp, err := dockerClient.ContainerExecCreate(ctx, containerId, execConfig)
 	if err != nil {
 		return 0, stacktrace.Propagate(
 			err,
@@ -1198,20 +1198,27 @@ func (manager *DockerManager) RunUserServiceExecCommands(context context.Context
 	//  ...but ContainerExecAttach **actually starts the exec command!!!!**
 	// We used to be doing them both, but then we were hitting this occasional race condition: https://github.com/moby/moby/issues/42408
 	// Therefore, we ONLY call Attach, without Start
-	attachResp, err := dockerClient.ContainerExecAttach(context, execId, execStartConfig)
+	attachResp, err := dockerClient.ContainerExecAttach(ctx, execId, execStartConfig)
 	if err != nil {
 		return 0, stacktrace.Propagate(err, "An error occurred starting/attaching to the exec command")
 	}
 	defer attachResp.Close()
+	// Docker's upgraded connection outlives the HTTP request context.
+	stop := context.AfterFunc(ctx, attachResp.Close)
+	defer stop()
 
 	// NOTE: We have to demultiplex the logs that come back
 	// This will keep reading until it receives EOF
 	concurrentWriter := concurrent_writer.NewConcurrentWriter(logOutput)
-	if _, err := stdcopy.StdCopy(concurrentWriter, concurrentWriter, attachResp.Reader); err != nil {
+	_, err = stdcopy.StdCopy(concurrentWriter, concurrentWriter, attachResp.Reader)
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if err != nil {
 		return 0, stacktrace.Propagate(err, "An error occurred copying the exec command output to the given output writer")
 	}
 
-	inspectResponse, err := dockerClient.ContainerExecInspect(context, execId)
+	inspectResponse, err := dockerClient.ContainerExecInspect(ctx, execId)
 	if err != nil {
 		return 0, stacktrace.Propagate(err, "An error occurred inspecting the exec to get the response code")
 	}
